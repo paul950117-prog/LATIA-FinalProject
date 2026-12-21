@@ -15,6 +15,8 @@ import {
   syncBillStepStackOnPopState,
   toggleBillItemEqualMember,
   toggleBillItemMode,
+  resolveBillRoundUpMemberIds,
+  setBillRoundUpMode,
   toggleBillMemberRoundUp,
   validateBillDraft,
   validateBillItemInput,
@@ -246,7 +248,7 @@ describe("分帳建房表單邏輯", () => {
     expect(parseBillDraft(null)).toBeNull();
   });
 
-  it("確認明細與無條件進位會正確計算、過濾付款人並保留於草稿還原", () => {
+  it("差額處理三種方式與逐人自訂都會正確計算並寫進建房內容", () => {
     let draft = createDefaultBillDraft();
     draft.name = "火鍋";
     draft = addBillMemberDraft(draft, "m-1", "甲");
@@ -258,34 +260,68 @@ describe("分帳建房表單邏輯", () => {
       items: [createBillItemDraft("i-1", "湯底", 100, draft.members)],
     };
 
+    // 付款人吸收（預設）
     const s0 = calculateBillDraftSummary(draft);
+    expect(draft.roundUpMode).toBe("payer");
     expect(s0?.roundUpEligibleMemberIds).toEqual(["m-2", "m-3"]);
+    expect(s0?.shortfall).toBe(0.67);
     expect(s0?.memberTotals).toEqual({ "m-1": 34, "m-2": 33, "m-3": 33 });
 
-    // 付款人不能切換無條件進位
-    expect(toggleBillMemberRoundUp(draft, "m-1").roundUpMemberIds).toEqual([]);
-
-    draft = toggleBillMemberRoundUp(draft, "m-2");
-    const s1 = calculateBillDraftSummary(draft);
-    expect(s1?.memberTotals).toEqual({ "m-1": 33, "m-2": 34, "m-3": 33 });
-
-    // 草稿還原保留合法的 roundUpMemberIds，過濾付款人與不存在的成員
-    expect(parseBillDraft(draft)?.roundUpMemberIds).toEqual(["m-2"]);
-    expect(
-      parseBillDraft({ ...draft, roundUpMemberIds: ["m-1", "m-2", "m-2", "ghost"] })
-        ?.roundUpMemberIds,
-    ).toEqual(["m-2"]);
-
-    const payload = buildCreateBillRoomPayload(draft);
-    expect(payload.members).toEqual([
+    // 補到沒有缺額：只有名單前面的乙多付
+    const fill = setBillRoundUpMode(draft, "fill");
+    const sFill = calculateBillDraftSummary(fill);
+    expect(sFill?.memberTotals).toEqual({ "m-1": 33, "m-2": 34, "m-3": 33 });
+    expect(resolveBillRoundUpMemberIds(fill, sFill!)).toEqual(["m-2"]);
+    expect(buildCreateBillRoomPayload(fill).members).toEqual([
       { name: "甲" },
       { name: "乙", roundUp: true },
       { name: "丙" },
     ]);
+
+    // 被捨去的人都多付：乙丙都多付，付款人少付
+    const all = setBillRoundUpMode(draft, "all");
+    expect(calculateBillDraftSummary(all)?.memberTotals).toEqual({
+      "m-1": 32,
+      "m-2": 34,
+      "m-3": 34,
+    });
+
+    // 逐人自訂：從「補到沒有缺額」的結果改成只讓丙多付，方式變成自訂
+    const custom = toggleBillMemberRoundUp(fill, "m-3", ["m-2"]);
+    expect(custom.roundUpMode).toBe("custom");
+    expect(custom.roundUpMemberIds).toEqual(["m-2", "m-3"]);
+    const customOnlyC = toggleBillMemberRoundUp(custom, "m-2", ["m-2", "m-3"]);
+    expect(calculateBillDraftSummary(customOnlyC)?.memberTotals).toEqual({
+      "m-1": 33,
+      "m-2": 33,
+      "m-3": 34,
+    });
+
+    // 付款人不能切換
+    expect(toggleBillMemberRoundUp(draft, "m-1", []).roundUpMode).toBe("payer");
+
+    // 草稿還原保留方式，過濾付款人與不存在的成員
+    expect(parseBillDraft(fill)?.roundUpMode).toBe("fill");
+    const restored = parseBillDraft({
+      ...customOnlyC,
+      roundUpMemberIds: ["m-1", "m-3", "m-3", "ghost"],
+    });
+    expect(restored?.roundUpMode).toBe("custom");
+    expect(restored?.roundUpMemberIds).toEqual(["m-3"]);
+    // 舊草稿只有名單沒有方式，視為自訂
+    const legacy: Record<string, unknown> = { ...customOnlyC };
+    delete legacy.roundUpMode;
+    expect(parseBillDraft(legacy)?.roundUpMode).toBe("custom");
+
+    const payload = buildCreateBillRoomPayload(customOnlyC);
+    expect(payload.members).toEqual([
+      { name: "甲" },
+      { name: "乙" },
+      { name: "丙", roundUp: true },
+    ]);
     expect(createBillRoomSchema.safeParse(payload).success).toBe(true);
 
-    // 移除乙後 roundUpMemberIds 也跟著清除
-    const afterRemove = removeBillMemberDraft(draft, "m-2");
-    expect(afterRemove.roundUpMemberIds).toEqual([]);
+    // 移除丙後，逐人指定的名單也跟著清除
+    expect(removeBillMemberDraft(customOnlyC, "m-3").roundUpMemberIds).toEqual([]);
   });
 });

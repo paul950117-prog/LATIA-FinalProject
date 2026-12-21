@@ -28,7 +28,9 @@ import {
   getNextDraftSeq,
   RECEIPT_PROMPT,
   removeBillMemberDraft,
+  resolveBillRoundUpMemberIds,
   setBillItemRatioWeight,
+  setBillRoundUpMode,
   sumBillItems,
   toggleBillItemEqualMember,
   toggleBillItemMode,
@@ -38,6 +40,7 @@ import {
   validateBillMemberInput,
   type BillDraft,
   type BillFieldErrors,
+  type BillRoundUpMode,
 } from "@/components/client/bill-form";
 import { createDraftQuestion, type SignalFieldErrors } from "@/components/client/signal-form";
 import {
@@ -1145,6 +1148,15 @@ export function BillRoomFlow({
   const eligibleRoundUpSet = new Set(
     draftSummary?.roundUpEligibleMemberIds ?? [],
   );
+  const activeRoundUpIds = draftSummary
+    ? resolveBillRoundUpMemberIds(draft, draftSummary)
+    : [];
+  const roundUpModeLabel: Record<BillRoundUpMode, string> = {
+    payer: "付款人吸收",
+    fill: "補到沒有缺額",
+    all: "被捨去的人都多付",
+    custom: "自訂",
+  };
 
   return (
     <form
@@ -1173,7 +1185,6 @@ export function BillRoomFlow({
             const amount = draftSummary.memberTotals[member.id] ?? 0;
             const rawAmount = draftSummary.memberRawTotals[member.id] ?? amount;
             const canRoundUp = !isPayer && eligibleRoundUpSet.has(member.id);
-            const isRoundUp = canRoundUp && draft.roundUpMemberIds.includes(member.id);
 
             return (
               <div
@@ -1196,24 +1207,6 @@ export function BillRoomFlow({
                 </div>
 
                 <div className="flex shrink-0 items-center gap-3">
-                  {canRoundUp ? (
-                    <button
-                      type="button"
-                      role="checkbox"
-                      aria-checked={isRoundUp}
-                      onClick={() =>
-                        setDraft((prev) => toggleBillMemberRoundUp(prev, member.id))
-                      }
-                      style={isRoundUp ? { color: "#111113" } : undefined}
-                      className={`inline-flex h-7 items-center gap-1.5 rounded-full border px-2.5 text-[12px] font-medium transition-all duration-150 active:scale-95 ${
-                        isRoundUp
-                          ? "border-[var(--text)] bg-[var(--text)]"
-                          : "border-[var(--line-bright)] bg-transparent text-[var(--muted)] hover:border-[var(--text)] hover:text-[var(--text)]"
-                      }`}
-                    >
-                      無條件進位
-                    </button>
-                  ) : null}
                   <span className="min-w-[56px] text-right text-[15px] font-semibold tabular-nums text-[var(--text)]">
                     {formatAmount(amount)}
                   </span>
@@ -1240,6 +1233,101 @@ export function BillRoomFlow({
         className="stagger-item divide-y divide-[var(--line)] border-t border-b border-[var(--line)] pb-2"
         style={{ ["--i" as string]: 2 }}
       >
+        {draftSummary && draftSummary.roundUpEligibleMemberIds.length > 0 ? (
+          <div className="py-1">
+            <Collapsible
+              label="差額處理"
+              summary={`${
+                draftSummary.shortfall > 0
+                  ? `缺額 ${formatAmount(draftSummary.shortfall)}・`
+                  : ""
+              }${roundUpModeLabel[draft.roundUpMode]}`}
+            >
+              <div className="pb-2">
+                <div
+                  role="radiogroup"
+                  aria-label="差額處理"
+                  className="divide-y divide-[var(--line)]"
+                >
+                  {(["payer", "fill", "all"] as const).map((mode) => {
+                    const selected = draft.roundUpMode === mode;
+                    return (
+                      <button
+                        key={mode}
+                        type="button"
+                        role="radio"
+                        aria-checked={selected}
+                        onClick={() =>
+                          setDraft((prev) => setBillRoundUpMode(prev, mode))
+                        }
+                        className="flex min-h-[44px] w-full items-center justify-between gap-3 text-left text-[14px] text-[var(--text)]"
+                      >
+                        <span>{roundUpModeLabel[mode]}</span>
+                        <span
+                          className={`flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-full border-[1.5px] ${
+                            selected
+                              ? "border-[var(--text)]"
+                              : "border-[var(--faint)]"
+                          }`}
+                        >
+                          {selected ? (
+                            <span className="h-2 w-2 rounded-full bg-[var(--text)]" />
+                          ) : null}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+                <div className="mt-2 divide-y divide-[var(--line)] border-t border-[var(--line)]">
+                  {draft.members
+                    .filter(
+                      (member) =>
+                        member.id !== draft.payerId &&
+                        eligibleRoundUpSet.has(member.id),
+                    )
+                    .map((member) => {
+                      const checked = activeRoundUpIds.includes(member.id);
+                      return (
+                        <button
+                          key={member.id}
+                          type="button"
+                          role="checkbox"
+                          aria-checked={checked}
+                          onClick={() =>
+                            setDraft((prev) =>
+                              toggleBillMemberRoundUp(
+                                prev,
+                                member.id,
+                                activeRoundUpIds,
+                              ),
+                            )
+                          }
+                          className="flex min-h-[44px] w-full items-center justify-between gap-3 text-left text-[14px] text-[var(--text)]"
+                        >
+                          <span className="min-w-0 truncate">{member.name}</span>
+                          <span className="flex shrink-0 items-center gap-3">
+                            <span className="text-[13px] tabular-nums text-[var(--faint)]">
+                              {formatAmount(
+                                draftSummary.memberRawTotals[member.id] ?? 0,
+                              )}
+                            </span>
+                            <span
+                              className={`flex h-[20px] w-[20px] items-center justify-center rounded-[6px] border-[1.5px] transition-all duration-150 ${
+                                checked
+                                  ? "border-[var(--text)] bg-[var(--text)]"
+                                  : "border-[var(--faint)] bg-transparent"
+                              }`}
+                            />
+                          </span>
+                        </button>
+                      );
+                    })}
+                </div>
+              </div>
+            </Collapsible>
+          </div>
+        ) : null}
+
         <div className="py-1">
           <Collapsible
             label="服務費"

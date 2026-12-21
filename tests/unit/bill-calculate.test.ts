@@ -460,6 +460,8 @@ describe("分帳計算", () => {
       memberTotals: { a: 0, b: 0 },
       memberRawTotals: { a: 0, b: 0 },
       roundUpEligibleMemberIds: [],
+      shortfall: 0,
+      roundUpFillMemberIds: [],
       items: [],
     });
   });
@@ -702,5 +704,140 @@ describe("分帳計算", () => {
         }
       }
     }
+  });
+
+  describe("缺額與補到沒有缺額", () => {
+    const equalBill = (price: number, n: number, payerIndex = 0, fee = 0) => {
+      const ids = Array.from({ length: n }, (_, i) => `m${i}`);
+      return {
+        memberIds: ids,
+        payerMemberId: ids[payerIndex],
+        serviceFeePct: fee,
+        items: [
+          {
+            id: "i",
+            price,
+            shares: ids.map((memberId) => ({ memberId, weight: 1 })),
+          },
+        ],
+      };
+    };
+
+    it("100 元三人分：缺額 0.67，只補名單前面的一個人", () => {
+      const r = calculateBill(equalBill(100, 3));
+      expect(r.shortfall).toBe(0.67);
+      expect(r.roundUpFillMemberIds).toEqual(["m1"]);
+    });
+
+    it("599 元兩人分：各 299.5，乙進位成 300，付款人付 299，沒有缺額", () => {
+      const r = calculateBill(equalBill(599, 2));
+      expect(r.items[0].shares).toEqual({ m0: 299.5, m1: 299.5 });
+      expect(r.memberTotals).toEqual({ m0: 299, m1: 300 });
+      expect(r.shortfall).toBe(0);
+      expect(r.roundUpEligibleMemberIds).toEqual([]);
+    });
+
+    it("付款人沒有多付時缺額是 0，沒有人要補", () => {
+      // 101 元三人分：33.67 都四捨五入進位成 34，付款人付 33
+      const r = calculateBill(equalBill(101, 3));
+      expect(r.shortfall).toBe(0);
+      expect(r.roundUpFillMemberIds).toEqual([]);
+    });
+
+    it("缺額最高的人先補，一樣高照名單順序", () => {
+      // 乙份額 1.4（捨去 0.4），丙份額 1.3（捨去 0.3），丁份額 1.3（捨去 0.3），付款人 1.0
+      const r = calculateBill({
+        memberIds: ["a", "b", "c", "d"],
+        payerMemberId: "a",
+        serviceFeePct: 0,
+        items: [
+          {
+            id: "x",
+            price: 5,
+            shares: [
+              { memberId: "a", weight: 10 },
+              { memberId: "b", weight: 14 },
+              { memberId: "c", weight: 13 },
+              { memberId: "d", weight: 13 },
+            ],
+          },
+        ],
+      });
+      expect(r.roundUpEligibleMemberIds).toEqual(["b", "c", "d"]);
+      expect(r.shortfall).toBe(1);
+      expect(r.roundUpFillMemberIds).toEqual(["b"]);
+      const filled = calculateBill({
+        memberIds: ["a", "b", "c", "d"],
+        payerMemberId: "a",
+        serviceFeePct: 0,
+        roundUpMemberIds: r.roundUpFillMemberIds,
+        items: [
+          {
+            id: "x",
+            price: 5,
+            shares: [
+              { memberId: "a", weight: 10 },
+              { memberId: "b", weight: 14 },
+              { memberId: "c", weight: 13 },
+              { memberId: "d", weight: 13 },
+            ],
+          },
+        ],
+      });
+      expect(Object.values(filled.memberTotals).reduce((x, y) => x + y, 0)).toBe(5);
+    });
+
+    it("沒有付款人時缺額是 0", () => {
+      const r = calculateBill({ ...equalBill(100, 3), payerMemberId: null });
+      expect(r.shortfall).toBe(0);
+      expect(r.roundUpFillMemberIds).toEqual([]);
+    });
+
+    it("隨機帳單：補完後總額不變，付款人不再多付，而且沒有多補", () => {
+      const rng = createRng(20261221);
+      for (let round = 0; round < 3000; round += 1) {
+        const n = 2 + Math.floor(rng() * 9);
+        const price = 1 + Math.floor(rng() * 5000);
+        const fee = [0, 10, 12.34, 0.49][Math.floor(rng() * 4)];
+        const payerIndex = Math.floor(rng() * n);
+        const input = equalBill(price, n, payerIndex, fee);
+        input.items[0].shares = input.items[0].shares.map((share) => ({
+          ...share,
+          weight: Math.floor(rng() * 4),
+        }));
+        if (input.items[0].shares.every((share) => share.weight === 0)) {
+          input.items[0].shares[0].weight = 1;
+        }
+        const base = calculateBill(input);
+        const filled = calculateBill({
+          ...input,
+          roundUpMemberIds: base.roundUpFillMemberIds,
+        });
+        const label = JSON.stringify({ round, n, price, fee, payerIndex });
+        expect(
+          Object.values(filled.memberTotals).reduce((x, y) => x + y, 0),
+          label,
+        ).toBe(filled.total);
+        expect(base.roundUpFillMemberIds.length, label).toBeLessThanOrEqual(
+          base.roundUpEligibleMemberIds.length,
+        );
+        const payerId = input.memberIds[payerIndex];
+        const payerFair = filled.memberRawTotals[payerId];
+        const afterShort = filled.memberTotals[payerId] - payerFair;
+        if (base.roundUpFillMemberIds.length < base.roundUpEligibleMemberIds.length) {
+          expect(afterShort, label).toBeLessThanOrEqual(0.005);
+        }
+        if (base.roundUpFillMemberIds.length > 0) {
+          const oneLess = calculateBill({
+            ...input,
+            roundUpMemberIds: base.roundUpFillMemberIds.slice(0, -1),
+          });
+          expect(
+            oneLess.memberTotals[payerId] - oneLess.memberRawTotals[payerId],
+            label,
+          ).toBeGreaterThan(-0.005);
+        }
+      }
+    });
   });
 });

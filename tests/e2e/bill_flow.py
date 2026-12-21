@@ -230,36 +230,57 @@ def run_100_flow(browser) -> None:
 
     # Step 4: 確認明細
     expect(page.get_by_role("heading", name="確認明細")).to_be_visible()
-    round_up_buttons = page.get_by_role("checkbox", name="無條件進位")
-    expect(round_up_buttons).to_have_count(2)
+    expect(page.get_by_text("缺額 0.67")).to_be_visible()
+    page.get_by_role("button", name="差額處理").click()
+    persons = page.get_by_role("checkbox")
+    expect(persons).to_have_count(2)
 
-    # 切換第一位非付款人（乙）無條件進位：甲 33、乙 34、丙 33
-    round_up_buttons.nth(0).click()
-    expect(round_up_buttons.nth(0)).to_have_attribute("aria-checked", "true")
+    # 付款人吸收（預設）：甲 34、乙 33、丙 33
+    expect(page.get_by_role("radio", name="付款人吸收")).to_have_attribute("aria-checked", "true")
+
+    # 補到沒有缺額：名單前面的乙多付，甲 33、乙 34、丙 33
+    page.get_by_role("radio", name="補到沒有缺額").click()
+    expect(persons.nth(0)).to_have_attribute("aria-checked", "true")
+    expect(persons.nth(1)).to_have_attribute("aria-checked", "false")
     expect(page.get_by_text("34", exact=True)).to_be_visible()
     maybe_shot(page, "100-create-confirm.png")
 
-    # 畫面上一頁再下一步，確認無條件進位選擇還在
+    # 被捨去的人都多付：乙丙各 34，甲 32
+    page.get_by_role("radio", name="被捨去的人都多付").click()
+    expect(persons.nth(0)).to_have_attribute("aria-checked", "true")
+    expect(persons.nth(1)).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_text("32", exact=True)).to_be_visible()
+
+    # 逐人改成只有丙多付：方式變成自訂
+    persons.nth(0).click()
+    expect(persons.nth(0)).to_have_attribute("aria-checked", "false")
+    expect(persons.nth(1)).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_text("自訂")).to_be_visible()
+
+    # 畫面上一頁再下一步，確認選擇還在
     page.get_by_role("button", name="上一頁").click()
     expect(page.get_by_role("heading", name="分帳")).to_be_visible()
     page.get_by_role("button", name="下一步").click()
-    expect(page.get_by_role("checkbox", name="無條件進位").nth(0)).to_have_attribute("aria-checked", "true")
+    page.get_by_role("button", name="差額處理").click()
+    expect(page.get_by_role("checkbox").nth(1)).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_role("checkbox").nth(0)).to_have_attribute("aria-checked", "false")
 
-    # 瀏覽器返回鍵再前進，確認無條件進位選擇還在
+    # 瀏覽器返回鍵再前進，確認選擇還在
     page.go_back()
     expect(page.get_by_role("heading", name="分帳")).to_be_visible()
     page.go_forward()
-    expect(page.get_by_role("checkbox", name="無條件進位").nth(0)).to_have_attribute("aria-checked", "true")
+    page.get_by_role("button", name="差額處理").click()
+    expect(page.get_by_role("checkbox").nth(1)).to_have_attribute("aria-checked", "true")
 
-    # 儲存並驗證 payload 帶出乙 roundUp: true
+    # 儲存並驗證 payload 帶出丙 roundUp: true
     page.get_by_role("button", name="儲存").click()
     page.wait_for_timeout(400)
     assert len(captured) == 1, f"Expected 1 POST /api/rooms call, got {len(captured)}"
     members = captured[0]["members"]
     assert members == [
         {"name": "甲"},
-        {"name": "乙", "roundUp": True},
-        {"name": "丙"},
+        {"name": "乙"},
+        {"name": "丙", "roundUp": True},
     ], f"Unexpected members payload: {members}"
 
     # 房主頁展開鍋底顯示 33.33

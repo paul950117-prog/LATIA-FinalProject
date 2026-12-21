@@ -39,11 +39,17 @@ export interface BillItemDraft {
   weights: Record<string, number>;
 }
 
+/** 差額處理：付款人吸收、補到沒有缺額、被捨去的人都多付，或逐人自訂。 */
+export type BillRoundUpMode = "payer" | "fill" | "all" | "custom";
+
 export interface BillDraft {
   name: string;
   items: BillItemDraft[];
   members: BillMemberDraft[];
   payerId: string | null;
+  /** 差額處理的方式。 */
+  roundUpMode: BillRoundUpMode;
+  /** 只有 roundUpMode 是 custom 時才用，逐人指定多付的成員。 */
   roundUpMemberIds: string[];
   serviceFeeEnabled: boolean;
   serviceFeeText: string;
@@ -278,11 +284,19 @@ export function parseBillDraft(raw: unknown): BillDraft | null {
       )
     : [];
 
+  const roundUpMode: BillRoundUpMode =
+    raw.roundUpMode === "fill" || raw.roundUpMode === "all" || raw.roundUpMode === "custom"
+      ? raw.roundUpMode
+      : roundUpMemberIds.length > 0
+        ? "custom"
+        : "payer";
+
   return {
     name: raw.name,
     items,
     members,
     payerId,
+    roundUpMode,
     roundUpMemberIds: Array.from(new Set(roundUpMemberIds)),
     serviceFeeEnabled: raw.serviceFeeEnabled,
     serviceFeeText: raw.serviceFeeText,
@@ -301,6 +315,7 @@ export function createDefaultBillDraft(): BillDraft {
     items: [],
     members: [],
     payerId: null,
+    roundUpMode: "payer",
     roundUpMemberIds: [],
     serviceFeeEnabled: false,
     serviceFeeText: "10",
@@ -434,24 +449,73 @@ export function removeBillMemberDraft(
   };
 }
 
-/** 切換單一成員的無條件進位設定。付款人不可切換。 */
+/** 改差額處理的方式。選「自訂」以外的方式時，清掉逐人指定的名單。 */
+export function setBillRoundUpMode(
+  draft: BillDraft,
+  mode: Exclude<BillRoundUpMode, "custom">,
+): BillDraft {
+  return { ...draft, roundUpMode: mode, roundUpMemberIds: [] };
+}
+
+/** 照目前的差額處理方式，算出實際多付（無條件進位）的成員 ID。 */
+export function resolveBillRoundUpMemberIds(
+  draft: BillDraft,
+  summary: BillCalculationResult,
+): string[] {
+  if (draft.roundUpMode === "fill") {
+    return summary.roundUpFillMemberIds;
+  }
+  if (draft.roundUpMode === "all") {
+    return summary.roundUpEligibleMemberIds;
+  }
+  if (draft.roundUpMode === "custom") {
+    const eligible = new Set(summary.roundUpEligibleMemberIds);
+    return draft.roundUpMemberIds.filter((id) => eligible.has(id));
+  }
+  return [];
+}
+
+/** 逐人切換是否多付，切換後方式變成自訂。付款人不可切換。 */
 export function toggleBillMemberRoundUp(
   draft: BillDraft,
   memberId: string,
+  currentIds: ReadonlyArray<string>,
 ): BillDraft {
   if (draft.payerId === memberId) {
     return draft;
   }
-  const exists = draft.roundUpMemberIds.includes(memberId);
+  const exists = currentIds.includes(memberId);
   return {
     ...draft,
+    roundUpMode: "custom",
     roundUpMemberIds: exists
-      ? draft.roundUpMemberIds.filter((id) => id !== memberId)
-      : [...draft.roundUpMemberIds, memberId],
+      ? currentIds.filter((id) => id !== memberId)
+      : [...currentIds, memberId],
   };
 }
 
-/** 計算整個草稿帳單（含服務費、無條件進位與付款人差額）。 */
+function runBillCalculation(
+  draft: BillDraft,
+  roundUpMemberIds: ReadonlyArray<string>,
+): BillCalculationResult {
+  const feeRes = parseServiceFeePct(draft.serviceFeeEnabled, draft.serviceFeeText);
+  return calculateBill({
+    memberIds: draft.members.map((member) => member.id),
+    payerMemberId: draft.payerId,
+    serviceFeePct: feeRes.ok ? feeRes.value : 0,
+    roundUpMemberIds,
+    items: draft.items.map((item) => ({
+      id: item.id,
+      price: item.price,
+      shares: draft.members.map((member) => ({
+        memberId: member.id,
+        weight: item.weights[member.id] ?? 0,
+      })),
+    })),
+  });
+}
+
+/** 計算整個草稿帳單（含服務費、差額處理與付款人差額）。 */
 export function calculateBillDraftSummary(
   draft: BillDraft,
 ): BillCalculationResult | null {
@@ -467,21 +531,14 @@ export function calculateBillDraftSummary(
       return null;
     }
   }
-  const feeRes = parseServiceFeePct(draft.serviceFeeEnabled, draft.serviceFeeText);
-  return calculateBill({
-    memberIds: draft.members.map((member) => member.id),
-    payerMemberId: draft.payerId,
-    serviceFeePct: feeRes.ok ? feeRes.value : 0,
-    roundUpMemberIds: draft.roundUpMemberIds,
-    items: draft.items.map((item) => ({
-      id: item.id,
-      price: item.price,
-      shares: draft.members.map((member) => ({
-        memberId: member.id,
-        weight: item.weights[member.id] ?? 0,
-      })),
-    })),
-  });
+  const first = runBillCalculation(
+    draft,
+    draft.roundUpMode === "custom" ? draft.roundUpMemberIds : [],
+  );
+  if (draft.roundUpMode === "fill" || draft.roundUpMode === "all") {
+    return runBillCalculation(draft, resolveBillRoundUpMemberIds(draft, first));
+  }
+  return first;
 }
 
 /** 切換單一品項在平分與按比例之間的模式；切回平分時有份數者正規化為 1。 */
@@ -788,7 +845,9 @@ export function buildCreateBillRoomPayload(draft: BillDraft): CreateBillRoomPayl
   );
   const summary = calculateBillDraftSummary(draft);
   const eligibleSet = new Set(summary?.roundUpEligibleMemberIds ?? []);
-  const roundUpSet = new Set(draft.roundUpMemberIds);
+  const roundUpSet = new Set(
+    summary ? resolveBillRoundUpMemberIds(draft, summary) : [],
+  );
 
   return {
     type: "bill",

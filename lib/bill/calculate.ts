@@ -28,6 +28,16 @@ export interface BillCalculationResult {
   memberRawTotals: Record<string, number>;
   /** 非付款人且被捨去（可切換無條件進位）的成員 ID。 */
   roundUpEligibleMemberIds: string[];
+  /**
+   * 付款人比自己的實際份額多付的金額（到小數點後兩位），不含任何無條件進位。
+   * 沒有付款人或付款人沒有多付時為 0。
+   */
+  shortfall: number;
+  /**
+   * 「補到沒有缺額」要進位的成員 ID：從被捨去金額最高的開始，
+   * 金額一樣照名單順序，進位到缺額小於等於 0 為止。
+   */
+  roundUpFillMemberIds: string[];
   items: BillItemCalculation[];
 }
 
@@ -205,7 +215,10 @@ export function calculateBill(input: CalculateBillInput): BillCalculationResult 
   const memberTotals: Record<string, number> = {};
   const memberRawTotals: Record<string, number> = {};
   const roundUpEligibleMemberIds: string[] = [];
+  const roundedOffs: Array<{ memberId: string; num: bigint; den: bigint; order: number }> = [];
+  let payerFinal: Fraction | null = null;
   let nonPayerSum = 0;
+  let baselineNonPayerSum = 0;
 
   for (const memberId of memberIds) {
     const raw = memberSubtotals.get(memberId)!;
@@ -214,13 +227,21 @@ export function calculateBill(input: CalculateBillInput): BillCalculationResult 
     memberRawTotals[memberId] = roundToTwoDecimals(finalNum, finalDen);
 
     if (hasPayerInRoom && memberId === payerMemberId) {
+      payerFinal = { num: finalNum, den: finalDen };
       continue;
     }
 
     const rounded = roundHalfUp(finalNum, finalDen);
+    baselineNonPayerSum += rounded;
     const wasRoundedDown = finalNum > BigInt(rounded) * finalDen;
     if (wasRoundedDown) {
       roundUpEligibleMemberIds.push(memberId);
+      roundedOffs.push({
+        memberId,
+        num: finalNum - BigInt(rounded) * finalDen,
+        den: finalDen,
+        order: roundedOffs.length,
+      });
     }
     const finalAmount =
       wasRoundedDown && roundUpSet.has(memberId)
@@ -234,6 +255,27 @@ export function calculateBill(input: CalculateBillInput): BillCalculationResult 
     memberTotals[payerMemberId] = normalizeZero(total - nonPayerSum);
   }
 
+  let shortfall = 0;
+  const roundUpFillMemberIds: string[] = [];
+  if (payerFinal !== null) {
+    const payerPays = BigInt(total - baselineNonPayerSum);
+    const shortNum = payerPays * payerFinal.den - payerFinal.num;
+    if (shortNum > ZERO) {
+      shortfall = roundToTwoDecimals(shortNum, payerFinal.den);
+      const needed = Number((shortNum + payerFinal.den - ONE) / payerFinal.den);
+      const ordered = [...roundedOffs].sort((a, b) => {
+        const diff = a.num * b.den - b.num * a.den;
+        if (diff !== ZERO) {
+          return diff > ZERO ? -1 : 1;
+        }
+        return a.order - b.order;
+      });
+      for (const entry of ordered.slice(0, needed)) {
+        roundUpFillMemberIds.push(entry.memberId);
+      }
+    }
+  }
+
   return {
     subtotal,
     serviceFee,
@@ -241,6 +283,8 @@ export function calculateBill(input: CalculateBillInput): BillCalculationResult 
     memberTotals,
     memberRawTotals,
     roundUpEligibleMemberIds,
+    shortfall,
+    roundUpFillMemberIds,
     items: calculatedItems,
   };
 }
